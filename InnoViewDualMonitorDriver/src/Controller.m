@@ -16,6 +16,8 @@
 #include "ms9132.h"
 
 #define DISPLAY_GRACE_S 5.0  // keep the virtual display this long after unplug or HPD loss
+#define QUICK_RETRY_S 0.2  // poll interval while the display is kept for a monitor that should be back soon
+#define STATS_FRESH_S 2.0  // UI statistics asked for less often than this fall back to the last log period
 #define HPD_CHECK_S 0.5  // status register poll, as the vendor driver
 #define HPD_MISSES 2     // consecutive HPD-low reads before the monitor counts as gone
 // The screen goes dark a few seconds after the last transfer, so while the
@@ -76,12 +78,17 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     size_t _pktCap;
     uint64_t _cfgGen;    // generation the chip is configured for, 0 = not configured
     ms_rect _prevDirty;  // new content of the previous transfer (the chip double-buffers)
-    BOOL _screenEnabled, _sinkPresent, _edidRead;
+    BOOL _screenEnabled, _sinkPresent, _edidSerialRead, _edidLogged;
     int _hpdMisses;
     double _lastHpdCheck;
     double _lastSend;
+    double _lastUsable;  // last moment the monitor answered, or nobody could have missed it (sleep)
+    BOOL _quickRetry;    // inside the grace period: look for the device more often
+    BOOL _wasBlank;      // the displays were asleep on the previous pass
     int _lastOpenError;
     uint32_t _edidSerial;
+    NSString *_streamDetail;  // "W×H" of the streaming state, rebuilt only when the size changes
+    int _streamDetailW, _streamDetailH;
 
     _Atomic uint64_t _statFrames, _statBytes;
     // For the periodic log line: captured frames with changes, full-frame
@@ -89,6 +96,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     _Atomic uint64_t _statCaptured, _statFull, _statSendNs;
     uint64_t _logPrev[5];
     double _logPrevTime;
+    double _logFps, _logMbps;  // rates of the last log period
     dispatch_source_t _statsTimer;
     uint64_t _lastFrames, _lastBytes;
     double _lastStatTime;
@@ -99,9 +107,11 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     // Main thread only.
     MSVirtualDisplay *_vd;
     MSCapture *_capture;
-    BOOL _captureStarting, _accessRequested, _retryScheduled, _needsRelaunch;
+    BOOL _captureStarting, _accessRequested, _retryPending, _needsRelaunch;
     BOOL _displaysAsleep, _displayFailed;
     double _wakeTime;
+    double _retryAt;     // when the pending retry fires
+    uint64_t _retrySeq;  // identifies the pending retry; older ones are ignored
     NSString *_lastCaptureError;
     int _notFoundRetries;
 
@@ -160,6 +170,8 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
              full = cur[3] - _logPrev[3], sendNs = cur[4] - _logPrev[4];
     memcpy(_logPrev, cur, sizeof cur);
     _logPrevTime = t;
+    _logFps = dt > 0 ? frames / dt : 0;
+    _logMbps = dt > 0 ? bytes / dt / 1e6 : 0;
     if (frames == 0 || dt <= 0) return;
     msx_log("stats: captured %.1f fps, sent %.1f fps (%.0f%% full), %.1f MB/s, USB busy %.0f%%, %.1f ms/transfer, %s",
             captured / dt, frames / dt, 100.0 * full / frames, bytes / dt / 1e6, sendNs / 1e9 / dt * 100,
@@ -292,10 +304,14 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     double t = now_s();
     uint64_t f = atomic_load(&_statFrames), b = atomic_load(&_statBytes);
     double dt = t - _lastStatTime;
-    *fps = *mbps = 0;
-    if (_lastStatTime > 0 && dt > 0) {
+    if (_lastStatTime > 0 && dt > 0 && dt < STATS_FRESH_S) {
         *fps = (f - _lastFrames) / dt;
         *mbps = (b - _lastBytes) / dt / 1e6;
+    } else {
+        // Not asked for a while (the menu was closed): an average over all that
+        // time would say nothing, so the last log period stands in.
+        *fps = _logFps;
+        *mbps = _logMbps;
     }
     _lastStatTime = t;
     _lastFrames = f;
@@ -319,76 +335,101 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
 }
 
 - (void)deviceThread {
-    double lastPresent = now_s();
-    for (;;) {
-        pthread_mutex_lock(&_fl);
-        BOOL quit = _quit, sleep = _sleepReq;
-        pthread_mutex_unlock(&_fl);
-        if (quit) break;
-        if (sleep) {
-            [self enterSleep];
-            continue;
+    _lastUsable = now_s();
+    for (BOOL run = YES; run;) {
+        // The thread never returns to a run loop: without this, objects
+        // autoreleased here would pile up for as long as the app runs.
+        @autoreleasepool {
+            run = [self deviceStep];
         }
-
-        if (!_dev) {
-            int r = ms_open(&_dev);
-            if (r == MS_ERR_NOT_FOUND) {
-                if (_lastOpenError != r) msx_log("device not found");
-                _lastOpenError = r;
-                [self setUsbSpeed:0];
-                [self setState:MSStateNoDevice detail:@""];
-                if (now_s() - lastPresent > DISPLAY_GRACE_S) [self setDisplayWanted:NO];
-                [self waitFor:1.0];
-                continue;
-            }
-            lastPresent = now_s();
-            if (r < 0) {
-                if (_lastOpenError != r) msx_log("open failed: %s (0x%08x)", ms_strerror(r), r);
-                _lastOpenError = r;
-                if (r == MS_ERR_BUSY)
-                    [self setState:MSStateBusy detail:@"used by another app (vendor driver?)"];
-                else
-                    [self setState:MSStateError detail:[NSString stringWithUTF8String:ms_strerror(r)]];
-                [self waitFor:r == MS_ERR_BUSY ? 2.0 : 1.0];
-                continue;
-            }
-            _lastOpenError = 0;
-            if ([self initDevice] < 0) {
-                [self releaseDevice:NO];
-                [self waitFor:1.0];
-                continue;
-            }
-        }
-
-        if (!_sinkPresent) {
-            uint8_t raw = 0;
-            int r = ms_hpd(_dev, &raw);
-            if (r < 0) {
-                [self deviceFailed:r what:"HPD read"];
-                continue;
-            }
-            if (r == 0) {
-                [self setState:MSStateWaitSink detail:@""];
-                // As the vendor driver: no monitor, no display (windows would be stranded on it).
-                if (now_s() - lastPresent > DISPLAY_GRACE_S) [self setDisplayWanted:NO];
-                [self waitFor:0.5];
-                continue;
-            }
-            msx_log("monitor connected (status 0x%02x)", raw);
-            _sinkPresent = YES;
-            _hpdMisses = 0;
-            _lastHpdCheck = now_s();
-            [self applyStatus:raw];
-            [self readEdid];
-            [self setDisplayWanted:YES];
-        }
-        lastPresent = now_s();
-
-        int r = [self streamStep];
-        if (r < 0) [self deviceFailed:r what:"stream"];
     }
     [self releaseDevice:YES];
     dispatch_semaphore_signal(_threadDone);
+}
+
+// Shorter while the monitor is expected back any moment.
+- (double)retryDelay:(double)delay {
+    return _quickRetry ? MIN(delay, QUICK_RETRY_S) : delay;
+}
+
+// One pass of the device thread: open the device, wait for the monitor, send
+// one transfer. NO = quit.
+- (BOOL)deviceStep {
+    pthread_mutex_lock(&_fl);
+    BOOL quit = _quit, sleep = _sleepReq, blank = _blankReq;
+    pthread_mutex_unlock(&_fl);
+    if (quit) return NO;
+    if (sleep) {
+        [self enterSleep];
+        _lastUsable = now_s();  // the clock runs during sleep: the grace period starts over on wake
+        return YES;
+    }
+
+    // As the vendor driver: no monitor, no display (windows would be stranded on
+    // it). The grace period counts from the last moment the monitor answered
+    // (not from the last successful open: a device that keeps failing would hold
+    // the display forever), and only while someone could be looking: a monitor
+    // that drops off the bus while the displays sleep keeps its display.
+    double t = now_s();
+    if (_sinkPresent || blank || _wasBlank) _lastUsable = t;  // also on the first pass after display wake
+    _wasBlank = blank;
+    BOOL inGrace = t - _lastUsable <= DISPLAY_GRACE_S;
+    if (!inGrace) [self setDisplayWanted:NO];
+    _quickRetry = inGrace && !blank;
+
+    if (!_dev) {
+        int r = ms_open(&_dev);
+        if (r == MS_ERR_NOT_FOUND) {
+            if (_lastOpenError != r) msx_log("device not found");
+            _lastOpenError = r;
+            [self setUsbSpeed:0];
+            [self setState:MSStateNoDevice detail:@""];
+            [self waitFor:[self retryDelay:1.0]];
+            return YES;
+        }
+        if (r < 0) {
+            if (_lastOpenError != r) msx_log("open failed: %s (0x%08x)", ms_strerror(r), r);
+            _lastOpenError = r;
+            if (r == MS_ERR_BUSY)
+                [self setState:MSStateBusy detail:@"used by another app (vendor driver?)"];
+            else
+                [self setState:MSStateError detail:[NSString stringWithUTF8String:ms_strerror(r)]];
+            [self waitFor:r == MS_ERR_BUSY ? 2.0 : [self retryDelay:1.0]];
+            return YES;
+        }
+        _lastOpenError = 0;
+        if ([self initDevice] < 0) {
+            [self releaseDevice:NO];
+            [self waitFor:[self retryDelay:1.0]];
+            return YES;
+        }
+    }
+
+    if (!_sinkPresent) {
+        uint8_t raw = 0;
+        int r = ms_hpd(_dev, &raw);
+        if (r < 0) {
+            [self deviceFailed:r what:"HPD read"];
+            return YES;
+        }
+        if (r == 0) {
+            [self setState:MSStateWaitSink detail:@""];
+            [self waitFor:[self retryDelay:0.5]];
+            return YES;
+        }
+        msx_log("monitor connected (status 0x%02x)", raw);
+        _sinkPresent = YES;
+        _hpdMisses = 0;
+        _lastHpdCheck = _lastUsable = now_s();
+        [self applyStatus:raw];
+        [self readEdidSerial];
+        [self setDisplayWanted:YES];
+        [self logEdid];
+    }
+
+    int r = [self streamStep];
+    if (r < 0) [self deviceFailed:r what:"stream"];
+    return YES;
 }
 
 - (int)initDevice {
@@ -426,7 +467,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     msx_log("%s failed: %s (0x%08x), reopening", what, ms_strerror(r), r);
     [self releaseDevice:NO];
     [self setState:MSStateError detail:[NSString stringWithUTF8String:ms_strerror(r)]];
-    [self waitFor:0.5];
+    [self waitFor:[self retryDelay:0.5]];
 }
 
 - (void)enterSleep {
@@ -438,17 +479,41 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     pthread_mutex_unlock(&_fl);
 }
 
-- (void)readEdid {
-    if (_edidRead) return;
+// The serial makes the virtual display the same monitor for macOS on every
+// launch. It sits in the first 16 bytes, so only those are read before the
+// display is created. A read that is not an EDID is not trusted (the display
+// then gets the default serial) and is repeated on the next connect.
+- (void)readEdidSerial {
+    if (_edidSerialRead) return;
+    uint8_t head[16];
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int r = ms_read_edid_bytes(_dev, 0, sizeof head, head);
+        if (r < 0) {
+            msx_log("EDID read failed: %s", ms_strerror(r));
+            return;
+        }
+        if (ms_edid_header_ok(head)) {
+            _edidSerial = head[12] | head[13] << 8 | head[14] << 16 | (uint32_t)head[15] << 24;
+            _edidSerialRead = YES;
+            return;
+        }
+    }
+    msx_log("EDID header is not valid, the display gets the default serial");
+}
+
+// The whole EDID, for the log only. It takes ~0.8 s, so it is read after the
+// display has been requested, while macOS sets the display and the capture up.
+- (void)logEdid {
+    if (_edidLogged) return;
     uint8_t edid[256];
     int n = ms_read_edid(_dev, edid);
     if (n < 0) {
         msx_log("EDID read failed: %s", ms_strerror(n));
         return;
     }
-    msx_log_hex("EDID:", edid, (size_t)n);
-    _edidSerial = edid[12] | edid[13] << 8 | edid[14] << 16 | (uint32_t)edid[15] << 24;
-    _edidRead = YES;
+    BOOL valid = ms_edid_header_ok(edid) && ms_edid_checksum_ok(edid);
+    msx_log_hex(valid ? "EDID:" : "EDID (not valid):", edid, (size_t)n);
+    _edidLogged = YES;
 }
 
 // Follows the orientation sensor: the picture is kept upright by flipping it in the driver.
@@ -577,6 +642,13 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
         _cfgGen = gen;
         _pending = ms_rect_full(w, h);
         _resync = YES;
+        if (!_frameValid) {
+            // Discarded while the lock was released (sleep, display removed): that
+            // picture must not be shown any more. The chip stays configured for
+            // the next frame.
+            pthread_mutex_unlock(&_fl);
+            return 0;
+        }
     }
     if (_resync) {
         // Both chip buffers are stale: the next two transfers are full frames.
@@ -586,8 +658,10 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
 
     ms_rect dirty = _pending;
     ms_rect send = ms_rect_union(dirty, _prevDirty);
-    // Keepalive: current content, so it is safe for either chip buffer.
-    if (keepalive) send = ms_rect_union(send, (ms_rect){0, 0, MS_RECT_ALIGN, 16});
+    // Keepalive: current content, so it is safe for either chip buffer. The
+    // changes of the previous transfer, if any, are a keepalive by themselves;
+    // joined with the corner they could grow to almost a full frame.
+    if (keepalive && ms_rect_empty(send)) send = (ms_rect){0, 0, MS_RECT_ALIGN, 16};
     _pending = (ms_rect){0, 0, 0, 0};
     int w = _sw, h = _sh;
     size_t len = ms_build_packet(_pkt, _shadow, (size_t)_sw * _bpp, _bpp, send);
@@ -610,7 +684,12 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
         _screenEnabled = YES;
         msx_log("streaming %dx%d", w, h);
     }
-    [self setState:MSStateStreaming detail:[NSString stringWithFormat:@"%d×%d", w, h]];
+    if (!_streamDetail || w != _streamDetailW || h != _streamDetailH) {  // not a new string per frame
+        _streamDetail = [NSString stringWithFormat:@"%d×%d", w, h];
+        _streamDetailW = w;
+        _streamDetailH = h;
+    }
+    [self setState:MSStateStreaming detail:_streamDetail];
     return 0;
 }
 
@@ -923,11 +1002,17 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     return _needsRelaunch;
 }
 
+// One retry is pending at a time. A request that is due sooner replaces it
+// (the quick retry after wake must not wait for a slow permission poll).
 - (void)scheduleCaptureRetry:(double)delay {
-    if (_retryScheduled) return;
-    _retryScheduled = YES;
+    double at = now_s() + delay;
+    if (_retryPending && at >= _retryAt) return;
+    _retryPending = YES;
+    _retryAt = at;
+    uint64_t seq = ++_retrySeq;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      self->_retryScheduled = NO;
+      if (seq != self->_retrySeq) return;  // replaced by a sooner one
+      self->_retryPending = NO;
       if (self->_vd)
           [self startCapture];
       else

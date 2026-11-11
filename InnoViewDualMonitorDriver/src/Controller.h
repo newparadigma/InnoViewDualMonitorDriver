@@ -38,6 +38,7 @@ typedef NS_ENUM(NSInteger, MSState) {
 @property(nonatomic, readonly) BOOL needsRelaunch;  // permission granted, capture needs a restart
 @property(nonatomic, readonly) BOOL displayFailed;  // the virtual display could not be created, retrying
 @property(nonatomic, readonly) CGDirectDisplayID displayID;  // 0 if none
+// Rates since the previous call, or of the last 5 s log period if that call was long ago.
 - (void)takeStatsFps:(double *)fps mbps:(double *)mbps;
 
 // The panel reports it is upside down; the driver flips the picture.

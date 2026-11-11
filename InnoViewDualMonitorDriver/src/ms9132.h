@@ -80,6 +80,11 @@ int ms_write_byte(ms_dev *dev, uint16_t addr, uint8_t value);
 
 // Reads up to 256 bytes of EDID (block 0 + optional block 1). Returns bytes read or <0.
 int ms_read_edid(ms_dev *dev, uint8_t edid[256]);
+// Reads count EDID bytes starting at offset (about 3 ms per byte). Returns 0 or <0.
+int ms_read_edid_bytes(ms_dev *dev, int offset, int count, uint8_t *out);
+// Sanity checks: the fixed 8-byte header, the checksum of a 128-byte block.
+int ms_edid_header_ok(const uint8_t *edid);
+int ms_edid_checksum_ok(const uint8_t *block);
 
 // Status register 0x32 (polled every 500 ms by the vendor driver):
 #define MS_STATUS_HPD     0x01  // monitor connected

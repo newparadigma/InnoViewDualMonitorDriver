@@ -12,9 +12,13 @@
 #include <unistd.h>
 
 #define KEEP_LOGS 20  // including the current one
+// A copy that runs for weeks starts a new file at this size, so that the logs
+// stay bounded (KEEP_LOGS files of this size at most).
+#define MAX_LOG_BYTES (2 * 1024 * 1024)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_file;
+static long g_size;  // bytes written to g_file
 static char g_path[1024];
 static char g_dir[1024];
 
@@ -40,11 +44,9 @@ static void prune_old_logs(void) {
     }
 }
 
-void msx_log_open(int to_file) {
-    const char *home = getenv("HOME");
-    snprintf(g_dir, sizeof g_dir, "%s/Library/Logs/InnoViewDualMonitorDriver", home ? home : "/tmp");
-    if (!to_file) return;
-    mkdir(g_dir, 0755);
+// Starts a new log file named after the current time. Called with g_lock held.
+static void open_log_file(void) {
+    if (g_file) fclose(g_file);
     prune_old_logs();
     time_t t = time(NULL);
     struct tm tm;
@@ -53,10 +55,28 @@ void msx_log_open(int to_file) {
     strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", &tm);
     snprintf(g_path, sizeof g_path, "%s/driver_%s.log", g_dir, stamp);
     g_file = fopen(g_path, "a");
+    g_size = 0;
     if (!g_file) g_path[0] = 0;
 }
 
-const char *msx_log_path(void) { return g_path[0] ? g_path : NULL; }
+void msx_log_open(int to_file) {
+    const char *home = getenv("HOME");
+    snprintf(g_dir, sizeof g_dir, "%s/Library/Logs/InnoViewDualMonitorDriver", home ? home : "/tmp");
+    if (!to_file) return;
+    mkdir(g_dir, 0755);
+    pthread_mutex_lock(&g_lock);
+    open_log_file();
+    pthread_mutex_unlock(&g_lock);
+}
+
+int msx_log_path(char *buf, size_t cap) {
+    pthread_mutex_lock(&g_lock);
+    int have = g_path[0] != 0;
+    if (have) snprintf(buf, cap, "%s", g_path);
+    pthread_mutex_unlock(&g_lock);
+    return have;
+}
+
 const char *msx_log_dir(void) { return g_dir; }
 
 void msx_log_line(const char *line) {
@@ -69,8 +89,18 @@ void msx_log_line(const char *line) {
     pthread_mutex_lock(&g_lock);
     fprintf(stderr, "[%s.%03d] %s\n", stamp, (int)(tv.tv_usec / 1000), line);
     if (g_file) {
-        fprintf(g_file, "[%s.%03d] %s\n", stamp, (int)(tv.tv_usec / 1000), line);
+        int n = fprintf(g_file, "[%s.%03d] %s\n", stamp, (int)(tv.tv_usec / 1000), line);
         fflush(g_file);
+        if (n > 0) g_size += n;
+        if (g_size >= MAX_LOG_BYTES) {
+            open_log_file();
+            if (g_file) {
+                n = fprintf(g_file, "[%s.%03d] log continued from the previous file\n", stamp,
+                            (int)(tv.tv_usec / 1000));
+                fflush(g_file);
+                if (n > 0) g_size += n;
+            }
+        }
     }
     pthread_mutex_unlock(&g_lock);
 }

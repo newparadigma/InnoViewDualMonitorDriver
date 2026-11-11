@@ -33,8 +33,10 @@ static void log_edid(ms_dev *dev) {
         msx_log("EDID read failed: %s", ms_strerror(n));
         return;
     }
-    static const uint8_t hdr[8] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
-    msx_log_hex(memcmp(edid, hdr, 8) == 0 ? "EDID:" : "EDID (bad header):", edid, n);
+    const char *title = "EDID:";
+    if (!ms_edid_header_ok(edid)) title = "EDID (bad header):";
+    else if (!ms_edid_checksum_ok(edid)) title = "EDID (bad checksum):";
+    msx_log_hex(title, edid, n);
     for (int d = 54; d <= 108; d += 18)
         if (edid[d] == 0 && edid[d + 1] == 0 && edid[d + 3] == 0xFC) {
             char name[14] = {0};

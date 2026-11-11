@@ -8,9 +8,9 @@
 @implementation AppDelegate {
     NSStatusItem *_item;
     MSController *_controller;
-    NSTimer *_timer;
+    NSTimer *_timer;  // runs only while the menu is open
     double _fps, _mbps;
-    __weak NSMenuItem *_statsItem;  // updated in place, also while the menu is open
+    __weak NSMenuItem *_statsItem;  // updated in place while the menu is open
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -34,14 +34,6 @@
     [nc addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
     [nc addObserver:self selector:@selector(screensDidSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [nc addObserver:self selector:@selector(screensDidWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
-
-    // Common modes: the timer keeps firing while the menu is open (event tracking mode).
-    _timer = [NSTimer timerWithTimeInterval:0.5
-                                    repeats:YES
-                                      block:^(NSTimer *t) {
-                                        [weakSelf tick];
-                                      }];
-    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
@@ -105,7 +97,26 @@
 }
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
+    [_controller takeStatsFps:&_fps mbps:&_mbps];
     [self rebuildMenu:menu];
+}
+
+// The statistics line is refreshed only while somebody can see it.
+- (void)menuWillOpen:(NSMenu *)menu {
+    [_timer invalidate];
+    __weak AppDelegate *weakSelf = self;
+    _timer = [NSTimer timerWithTimeInterval:0.5
+                                    repeats:YES
+                                      block:^(NSTimer *t) {
+                                        [weakSelf tick];
+                                      }];
+    // Common modes: the timer has to fire in the event tracking mode of an open menu.
+    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)menuDidClose:(NSMenu *)menu {
+    [_timer invalidate];
+    _timer = nil;
 }
 
 - (NSMenuItem *)info:(NSString *)title {
@@ -219,8 +230,8 @@
 }
 
 - (void)openLog:(id)sender {
-    const char *path = msx_log_path();
-    NSString *p = [NSString stringWithUTF8String:path ? path : msx_log_dir()];
+    char path[1024];
+    NSString *p = [NSString stringWithUTF8String:msx_log_path(path, sizeof path) ? path : msx_log_dir()];
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:p]];
 }
 

@@ -38,9 +38,10 @@ NSString *const MSCaptureErrorDomain = @"MSCapture";
     _size = CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
     CGDisplayModeRelease(mode);
 
+    // Only the display list is needed: the short window list is cheaper to collect.
     CGDirectDisplayID target = _displayID;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                               onScreenWindowsOnly:NO
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                               onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent *content, NSError *error) {
       dispatch_async(dispatch_get_main_queue(), ^{
         if (error) {

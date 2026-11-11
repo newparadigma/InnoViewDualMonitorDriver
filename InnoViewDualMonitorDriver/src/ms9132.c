@@ -320,15 +320,32 @@ static int command(ms_dev *d, uint8_t cmd, const uint8_t *data, int n, uint16_t 
 // ---------------------------------------------------------------------------
 // High level
 
+int ms_read_edid_bytes(ms_dev *d, int offset, int count, uint8_t *out) {
+    for (int i = 0; i < count; i++) {
+        int r = ms_read_byte(d, (uint16_t)(REG_EDID + offset + i), &out[i]);
+        if (r < 0) return r;
+    }
+    return 0;
+}
+
 int ms_read_edid(ms_dev *d, uint8_t edid[256]) {
     memset(edid, 0, 256);
-    int len = 128;
-    for (int i = 0; i < len; i++) {
-        int r = ms_read_byte(d, REG_EDID + i, &edid[i]);
-        if (r < 0) return r;
-        if (i == 126 && edid[126] > 0) len = 256;
-    }
-    return len;
+    int r = ms_read_edid_bytes(d, 0, 128, edid);
+    if (r < 0) return r;
+    if (edid[126] == 0) return 128;  // no extension block
+    r = ms_read_edid_bytes(d, 128, 128, edid + 128);
+    return r < 0 ? r : 256;
+}
+
+int ms_edid_header_ok(const uint8_t *edid) {
+    static const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    return memcmp(edid, hdr, sizeof hdr) == 0;
+}
+
+int ms_edid_checksum_ok(const uint8_t *block) {
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; i++) sum += block[i];
+    return sum == 0;
 }
 
 int ms_hpd(ms_dev *d, uint8_t *raw) {
