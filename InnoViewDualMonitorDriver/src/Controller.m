@@ -82,7 +82,8 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     int _hpdMisses;
     double _lastHpdCheck;
     double _lastSend;
-    double _lastUsable;  // last moment the monitor answered, or nobody could have missed it (sleep)
+    double _lastUsable;  // start of the grace period: the monitor answered, or nobody could have missed it (sleep)
+    BOOL _graceExtended;  // the device came back and the grace period started over; once per outage
     BOOL _quickRetry;    // inside the grace period: look for the device more often
     BOOL _wasBlank;      // the displays were asleep on the previous pass
     int _lastOpenError;
@@ -110,6 +111,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     BOOL _captureStarting, _accessRequested, _retryPending, _needsRelaunch;
     BOOL _displaysAsleep, _displayFailed;
     double _wakeTime;
+    uint64_t _captureStartEpoch;  // epoch of the capture that is running or starting
     double _retryAt;     // when the pending retry fires
     uint64_t _retrySeq;  // identifies the pending retry; older ones are ignored
     NSString *_lastCaptureError;
@@ -216,11 +218,18 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     msx_log("system did wake");
     [self setFlag:&_sleepReq to:NO];
     // Frames are dropped since "will sleep". With the displays asleep the
-    // capture restarts on their wake; otherwise nothing else restarts it.
+    // capture restarts on their wake; otherwise nothing else restarts it. When
+    // the displays woke first (usually ~0.4 s earlier), their capture is already
+    // up or on its way: restarting it again would only delay the first frame.
     if (!_displaysAsleep) {
         _wakeTime = now_s();
-        [self restartCapture];
+        if (![self captureIsCurrent]) [self restartCapture];
     }
+}
+
+// A capture whose frames count (started after the last discard) is running or starting.
+- (BOOL)captureIsCurrent {
+    return (_capture || _captureStarting) && _captureStartEpoch == [self captureEpoch];
 }
 
 - (void)displaysDidSleep {
@@ -362,6 +371,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     if (sleep) {
         [self enterSleep];
         _lastUsable = now_s();  // the clock runs during sleep: the grace period starts over on wake
+        _graceExtended = NO;
         return YES;
     }
 
@@ -371,7 +381,10 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
     // the display forever), and only while someone could be looking: a monitor
     // that drops off the bus while the displays sleep keeps its display.
     double t = now_s();
-    if (_sinkPresent || blank || _wasBlank) _lastUsable = t;  // also on the first pass after display wake
+    if (_sinkPresent || blank || _wasBlank) {  // also on the first pass after display wake
+        _lastUsable = t;
+        _graceExtended = NO;
+    }
     _wasBlank = blank;
     BOOL inGrace = t - _lastUsable <= DISPLAY_GRACE_S;
     if (!inGrace) [self setDisplayWanted:NO];
@@ -403,6 +416,14 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
             [self waitFor:[self retryDelay:1.0]];
             return YES;
         }
+        // Back within the grace period (a cable plugged in again): the monitor
+        // reports HPD only 1-2 s after power on, so the period starts over. Once
+        // per outage, or a device that keeps reopening without ever showing a
+        // monitor would hold the display again.
+        if (inGrace && !_graceExtended) {
+            _graceExtended = YES;
+            _lastUsable = now_s();
+        }
     }
 
     if (!_sinkPresent) {
@@ -421,6 +442,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
         _sinkPresent = YES;
         _hpdMisses = 0;
         _lastHpdCheck = _lastUsable = now_s();
+        _graceExtended = NO;
         [self applyStatus:raw];
         [self readEdidSerial];
         [self setDisplayWanted:YES];
@@ -465,6 +487,8 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
 
 - (void)deviceFailed:(int)r what:(const char *)what {
     msx_log("%s failed: %s (0x%08x), reopening", what, ms_strerror(r), r);
+    // The grace period counts from here: a transfer may have hung for seconds before failing.
+    if (_sinkPresent) _lastUsable = now_s();
     [self releaseDevice:NO];
     [self setState:MSStateError detail:[NSString stringWithUTF8String:ms_strerror(r)]];
     [self waitFor:[self retryDelay:0.5]];
@@ -899,7 +923,7 @@ static void display_reconfigured(CGDirectDisplayID display, CGDisplayChangeSumma
         return;
     }
     _captureStarting = YES;
-    uint64_t epoch = [self captureEpoch];
+    uint64_t epoch = _captureStartEpoch = [self captureEpoch];
     __weak MSController *weakSelf = self;
     MSCapture *cap = [[MSCapture alloc] initWithDisplay:_vd.displayID
                                                 handler:^(CVPixelBufferRef pb, const CGRect *dirty, size_t n) {
