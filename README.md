@@ -54,12 +54,12 @@ Checked on this hardware:
 - **upside-down panel**: when the screen is flipped, the monitor reports it and the picture is rotated 180° automatically
 - unplugging and plugging the cable back in: the picture returns in about 2.5 s
 - Mac sleep and wake, display sleep and wake
+- starting automatically at login
 - performance with full-screen 25 fps video: every frame delivered, ~104 MB/s over USB, the USB bus is 33–38% busy,
   the app uses ~4% of one CPU core (pixel conversion on the GPU)
 
 Not checked yet:
 - a USB 2.0 link (the monitor sometimes comes up as USB 2.0, see [Troubleshooting](#troubleshooting))
-- starting automatically at a real login (the login item is registered, but not tried at login)
 - other Apple Silicon Macs (M1, M2, M3), Intel Macs, macOS 14–26
 - the experimental RGB888 pixel format
 
