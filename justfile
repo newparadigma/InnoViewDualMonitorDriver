@@ -15,6 +15,10 @@ build:
 run:
     InnoViewDualMonitorDriver/build.sh run
 
+# build InnoViewDualMonitorDriver/build/InnoViewDualMonitorDriver.zip to give to someone else (no install)
+dist:
+    InnoViewDualMonitorDriver/build.sh dist
+
 # remove build products (the installed copy stays)
 clean:
     rm -rf InnoViewDualMonitorDriver/build

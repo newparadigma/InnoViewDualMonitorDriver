@@ -103,6 +103,18 @@ CODESIGN_IDENTITY="My Code Signing" ./InnoViewDualMonitorDriver/build.sh run
 After switching between the two, reset the permission as described under
 [Troubleshooting](#troubleshooting).
 
+### Giving a build to someone else
+
+`./InnoViewDualMonitorDriver/build.sh dist` (or `just dist`) builds
+`InnoViewDualMonitorDriver/build/InnoViewDualMonitorDriver.zip` without installing it, with the debug map stripped
+(it names the builder's home folder). The app is built for Apple Silicon only and is not notarized, so macOS
+blocks a downloaded copy. The recipient unpacks the zip, moves the app to Applications, removes the quarantine
+mark and then follows steps 1, 3 and 4 above:
+```bash
+xattr -dr com.apple.quarantine /Applications/InnoViewDualMonitorDriver.app
+```
+Instead of the command: try to open the app once, then System Settings → Privacy & Security → Open Anyway.
+
 ## Using it
 
 The menu bar icon and the first menu line show the state ("Monitor not connected", "Waiting for the monitor", "Running", "Screen asleep", "Device busy" and so on). The menu also has:

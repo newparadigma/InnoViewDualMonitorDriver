@@ -24,7 +24,11 @@ troubleshooting, how it works).
   Then it signs the app, `touch`es the bundle (icon cache) and installs to `~/Applications`: it copies to
   `.new` and swaps it in. `run` sends SIGTERM to the running copy, waits for it to exit, then `open`s the new one.
   Output goes to `InnoViewDualMonitorDriver/build/` (gitignored).
-- `justfile` (repo root): `build run clean stop start probe pattern log`.
+  `./build.sh dist` (added 2026-11-30): `strip -S` before signing, no install, packs
+  `build/InnoViewDualMonitorDriver.zip` with `ditto --norsrc --noextattr` (no local `com.apple.provenance`
+  xattrs as `._` entries). The recipient must remove quarantine (`xattr -dr com.apple.quarantine`) or use
+  "Open Anyway"; README "Giving a build to someone else" covers this.
+- `justfile` (repo root): `build run dist clean stop start probe pattern log`.
 - `icon/AppIcon.svg` + `icon/render_iconset.m`: the SVG is rendered by AppKit into an iconset, then
   `iconutil` makes the `.icns`.
 - `src/main.m`: `--probe` / `--pattern <sec> [full]` CLI modes log to stderr only. Otherwise the menu bar
@@ -157,5 +161,8 @@ registered once and only from `/Applications` or `~/Applications`).
 - Git: `main`; the latest commit is `ac26ead`.
 
 ## Current state
-No task in progress. The context file was written on 2026-11-30 after reading all sources, with no code
-changes. `agent_context.md` is not committed yet.
+2026-11-30: added `dist` mode (build.sh, justfile, README) to send a build to another person's Mac mini
+on macOS 27. Verified: zip ~0.8 MB, arm64 only, minos 14.0, no `/Users/` paths in the bundle, signature
+valid after `ditto -x -k`, unpacked binary runs `--probe` (device absent here). Not tested on the
+recipient's Mac (Gatekeeper and quarantine flow). Nothing committed yet: build.sh, justfile, README.md,
+agent_context.md are modified.

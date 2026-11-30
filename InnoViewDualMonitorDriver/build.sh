@@ -4,6 +4,8 @@
 # login item.
 #   ./build.sh       build and install
 #   ./build.sh run   also restart the running copy
+#   ./build.sh dist  build a copy to give to someone else: build/InnoViewDualMonitorDriver.zip
+#                    (no install, debug symbols stripped)
 # CODESIGN_IDENTITY=<name of a code signing certificate> signs with it instead
 # of ad hoc (see below).
 set -eu
@@ -46,6 +48,11 @@ fi
 mkdir -p "$APP/Contents/Resources"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
+# The debug map holds absolute paths of the object files (the builder's home
+# folder); a copy for someone else does not need it. Before signing: strip
+# breaks the signature.
+[ "${1:-}" = dist ] && strip -S "$APP/Contents/MacOS/InnoViewDualMonitorDriver"
+
 # The "Screen Recording" permission belongs to the designated requirement, so
 # it has to stay the same across rebuilds.
 # - With CODESIGN_IDENTITY (for example a self-signed "Code Signing"
@@ -67,6 +74,14 @@ fi
 # rebuilding its contents doesn't change; without this the old icon stays.
 touch "$APP"
 echo "built $APP"
+
+if [ "${1:-}" = dist ]; then
+    ZIP=build/InnoViewDualMonitorDriver.zip
+    rm -f "$ZIP"
+    ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"  # no local xattrs (provenance) in the archive
+    echo "packed $ZIP"
+    exit 0
+fi
 
 # Replace the installed copy by rename: a running instance keeps its old files.
 mkdir -p "$INSTALL_DIR"
